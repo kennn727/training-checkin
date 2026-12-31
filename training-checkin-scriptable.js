@@ -5,9 +5,11 @@
 //       然后在主屏幕添加 Scriptable 小组件，编辑小组件并选择这个脚本。
 //       推荐用「大号」小组件；「中号」也有完整打卡功能；「小号」只显示当天进度。
 //
-// 交互方式：直接在小组件里点动作行（或中号的胶囊按钮）即可打卡/取消；
-//           大号有 Day 1–7 切换；中号用顶部 ‹ Day 1/7 › 切换。
-// 数据：保存在 Scriptable 本地容器的 libraryDirectory 中，仅本机有效。
+// 日历：周一 = Day 1、周二 = Day 2……周日 = Day 7，按手机本地日历自动识别，
+//       小组件立即显示今天对应的训练日，不需要手动切换。
+// 交互方式：直接在小组件里点动作行（或中号的胶囊按钮）即可打卡/取消。
+// 数据：保存在 Scriptable 本地容器的 libraryDirectory 中，仅本机有效；
+//       每周一自动开始新的一周（上周数据不再显示）。
 
 const C = {
     bg: new Color("F4F7FC"),
@@ -85,26 +87,52 @@ const WORKOUTS = {
     }
 };
 
-const STORE_FILE = "training-checkin-v1.json";
+const STORE_FILE = "training-checkin-v2.json";
+// 周一=Day 1 …… 周日=Day 7
+const WEEKDAY_NAMES = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 
 function filePath() {
     const fm = FileManager.local();
     return fm.joinPath(fm.libraryDirectory(), STORE_FILE);
 }
 
-function defaultState() {
+function isoDate(date) {
+    const m = String(date.getMonth() + 1).padStart(2, "0");
+    const d = String(date.getDate()).padStart(2, "0");
+    return date.getFullYear() + "-" + m + "-" + d;
+}
+
+// JavaScript 的 getDay()：周日=0、周一=1……周六=6。
+// 这里把周一映射为训练日 1、周日映射为训练日 7。
+function trainingDayOf(date) {
+    const weekday = date.getDay();
+    return weekday === 0 ? 7 : weekday;
+}
+
+// 以本地日历的周一作为这一周的标识，例如 "2026-12-28"。
+function weekKeyOf(date) {
+    const monday = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+    monday.setDate(monday.getDate() - (trainingDayOf(date) - 1));
+    return isoDate(monday);
+}
+
+function dateLabel(date) {
+    return (date.getMonth() + 1) + "月" + date.getDate() + "日";
+}
+
+function defaultState(now) {
     const checkins = {};
     for (let d = 1; d <= 7; d++) {
         checkins[d] = {};
         WORKOUTS[d].exercises.forEach((key) => { checkins[d][key] = false; });
     }
-    return { day: 1, checkins };
+    return { week: weekKeyOf(now), checkins };
 }
 
-function sanitizeState(raw) {
-    const state = defaultState();
+function sanitizeState(raw, now) {
+    const state = defaultState(now);
     if (!raw || typeof raw !== "object") return state;
-    if (Number.isInteger(raw.day) && WORKOUTS[raw.day]) state.day = raw.day;
+    if (raw.week !== state.week) return state; // 换了新的一周：从零开始
     if (raw.checkins && typeof raw.checkins === "object") {
         for (let d = 1; d <= 7; d++) {
             const saved = raw.checkins[d];
@@ -115,12 +143,12 @@ function sanitizeState(raw) {
     return state;
 }
 
-function loadState() {
+function loadState(now) {
     try {
         const fm = FileManager.local(), p = filePath();
-        if (fm.fileExists(p)) return sanitizeState(JSON.parse(fm.readString(p)));
+        if (fm.fileExists(p)) return sanitizeState(JSON.parse(fm.readString(p)), now);
     } catch (e) { /* 损坏或首次运行：从默认值开始 */ }
-    return defaultState();
+    return defaultState(now);
 }
 
 function saveState(state) {
@@ -143,24 +171,17 @@ function doneCount(state, day) {
     return WORKOUTS[day].exercises.filter((key) => state.checkins[day][key] === true).length;
 }
 
-// widgetAction.id: "toggle:1:pushup"、"day:3"、"prev-day"、"next-day"
-function applyAction(state, id) {
+// widgetAction.id: "toggle:pushup"；同时兼容旧版 "toggle:1:pushup" 的 id。
+// 打卡的日期由本次运行时的“今天”决定，而不是由小组件上的旧文字决定。
+function applyAction(state, id, now) {
     const parts = String(id || "").split(":");
-    if (parts[0] === "toggle" && parts.length === 3) {
-        const day = Number(parts[1]), key = parts[2];
-        if (!WORKOUTS[day] || WORKOUTS[day].exercises.indexOf(key) < 0) return false;
+    if (parts[0] === "toggle" && (parts.length === 2 || parts.length === 3)) {
+        const key = parts[parts.length - 1];
+        const day = trainingDayOf(now);
+        if (WORKOUTS[day].exercises.indexOf(key) < 0) return false;
         state.checkins[day][key] = state.checkins[day][key] !== true;
-        state.day = day;
         return true;
     }
-    if (parts[0] === "day" && parts.length === 2) {
-        const day = Number(parts[1]);
-        if (!WORKOUTS[day]) return false;
-        state.day = day;
-        return true;
-    }
-    if (parts[0] === "prev-day") { state.day = state.day === 1 ? 7 : state.day - 1; return true; }
-    if (parts[0] === "next-day") { state.day = state.day === 7 ? 1 : state.day + 1; return true; }
     return false;
 }
 
@@ -197,34 +218,15 @@ function addBadge(parent, value, bg, fg, size) {
     return b;
 }
 
-function addDayTabs(widget, state) {
-    const row = widget.addStack();
-    row.centerAlignContent();
-    row.addSpacer();
-    for (let d = 1; d <= 7; d++) {
-        const active = state.day === d;
-        const tab = row.addStack();
-        tab.size = new Size(32, 25);
-        tab.centerAlignContent();
-        tab.cornerRadius = 8;
-        tab.backgroundColor = active ? C.blue : C.blueSoft;
-        tab.addSpacer();
-        addText(tab, String(d), { font: Font.semiboldSystemFont(12), color: active ? C.white : C.blue });
-        tab.addSpacer();
-        tab.setAction("切换到 Day " + d, { id: "day:" + d });
-        row.addSpacer();
-    }
-}
-
-function addLargeRow(widget, state, key) {
+function addLargeRow(widget, state, day, key) {
     const ex = EXERCISES[key];
-    const done = state.checkins[state.day][key] === true;
+    const done = state.checkins[day][key] === true;
     const row = widget.addStack();
     row.centerAlignContent();
     row.backgroundColor = done ? C.greenSoft : C.white;
     row.cornerRadius = 9;
     row.setPadding(4, 9, 4, 9);
-    row.setAction((done ? "取消打卡：" : "打卡：") + ex.name, { id: "toggle:" + state.day + ":" + key });
+    row.setAction((done ? "取消打卡：" : "打卡：") + ex.name, { id: "toggle:" + key });
 
     const icon = row.addImage(SFSymbol.named(done ? "checkmark.circle.fill" : "circle").image);
     icon.imageSize = new Size(15, 15);
@@ -238,26 +240,26 @@ function addLargeRow(widget, state, key) {
     });
 }
 
-function buildLarge(widget, state) {
+function buildLarge(widget, state, day, now) {
     widget.backgroundColor = C.bg;
     widget.setPadding(12, 16, 10, 16);
     widget.spacing = 0;
-    const w = WORKOUTS[state.day];
-    const done = doneCount(state, state.day), total = w.exercises.length;
+    const w = WORKOUTS[day];
+    const done = doneCount(state, day), total = w.exercises.length;
 
     const top = widget.addStack();
     top.centerAlignContent();
     addText(top, "训练 · 打卡", { font: Font.boldSystemFont(19), color: C.ink });
     top.addSpacer();
-    addBadge(top, "Day " + state.day + " · " + w.type, C.blueSoft, C.blue, 10);
+    addBadge(top, WEEKDAY_NAMES[day] + " · Day " + day + " · " + w.type, C.blueSoft, C.blue, 10);
     widget.addSpacer(4);
 
     const sub = widget.addStack();
     sub.centerAlignContent();
     addText(sub, w.subtitle, { font: Font.mediumSystemFont(11), color: C.sub, minScale: 0.8 });
-    widget.addSpacer(6);
-    addDayTabs(widget, state);
-    widget.addSpacer(7);
+    sub.addSpacer();
+    addText(sub, dateLabel(now), { font: Font.mediumSystemFont(10), color: C.sub });
+    widget.addSpacer(9);
 
     if (total === 0) {
         widget.addSpacer();
@@ -270,7 +272,7 @@ function buildLarge(widget, state) {
     } else {
         w.exercises.forEach((key, i) => {
             if (i > 0) widget.addSpacer(4);
-            addLargeRow(widget, state, key);
+            addLargeRow(widget, state, day, key);
         });
         widget.addSpacer(5);
         addText(widget, w.note, { font: Font.regularSystemFont(9.5), color: C.sub, minScale: 0.75 });
@@ -286,28 +288,15 @@ function buildLarge(widget, state) {
     });
 }
 
-function addStepButton(parent, symbol, actionId, label) {
-    const b = parent.addStack();
-    b.size = new Size(23, 22);
-    b.centerAlignContent();
-    b.cornerRadius = 6;
-    b.backgroundColor = C.blueSoft;
-    b.addSpacer();
-    addText(b, symbol, { font: Font.semiboldSystemFont(15), color: C.blue });
-    b.addSpacer();
-    b.setAction(label, { id: actionId });
-    return b;
-}
-
-function addMediumTile(parent, state, key) {
+function addMediumTile(parent, state, day, key) {
     const ex = EXERCISES[key];
-    const done = state.checkins[state.day][key] === true;
+    const done = state.checkins[day][key] === true;
     const tile = parent.addStack();
     tile.centerAlignContent();
     tile.backgroundColor = done ? C.greenSoft : C.white;
     tile.cornerRadius = 8;
     tile.setPadding(3, 7, 3, 7);
-    tile.setAction((done ? "取消打卡：" : "打卡：") + ex.name, { id: "toggle:" + state.day + ":" + key });
+    tile.setAction((done ? "取消打卡：" : "打卡：") + ex.name, { id: "toggle:" + key });
     const icon = tile.addImage(SFSymbol.named(done ? "checkmark.circle.fill" : "circle").image);
     icon.imageSize = new Size(13, 13);
     icon.tintColor = done ? C.green : C.checkOff;
@@ -315,22 +304,18 @@ function addMediumTile(parent, state, key) {
     addText(tile, ex.short, { font: Font.mediumSystemFont(12), color: done ? C.green : C.ink, minScale: 0.8 });
 }
 
-function buildMedium(widget, state) {
+function buildMedium(widget, state, day) {
     widget.backgroundColor = C.bg;
     widget.setPadding(10, 12, 10, 12);
     widget.spacing = 0;
-    const w = WORKOUTS[state.day];
-    const done = doneCount(state, state.day), total = w.exercises.length;
+    const w = WORKOUTS[day];
+    const done = doneCount(state, day), total = w.exercises.length;
 
     const top = widget.addStack();
     top.centerAlignContent();
     addText(top, "训练 · 打卡", { font: Font.boldSystemFont(15), color: C.ink });
     top.addSpacer();
-    addStepButton(top, "‹", "prev-day", "上一天");
-    top.addSpacer(4);
-    addText(top, "Day " + state.day + "/7", { font: Font.semiboldSystemFont(11), color: C.blue });
-    top.addSpacer(4);
-    addStepButton(top, "›", "next-day", "下一天");
+    addBadge(top, WEEKDAY_NAMES[day] + " · Day " + day + " · " + w.type, C.blueSoft, C.blue, 10);
 
     widget.addSpacer(2);
     const meta = widget.addStack();
@@ -353,28 +338,28 @@ function buildMedium(widget, state) {
     for (let i = 0; i < w.exercises.length; i += 2) {
         const row = widget.addStack();
         row.centerAlignContent();
-        addMediumTile(row, state, w.exercises[i]);
+        addMediumTile(row, state, day, w.exercises[i]);
         row.addSpacer();
-        if (w.exercises[i + 1]) addMediumTile(row, state, w.exercises[i + 1]);
+        if (w.exercises[i + 1]) addMediumTile(row, state, day, w.exercises[i + 1]);
         if (i + 2 < w.exercises.length) widget.addSpacer(4);
     }
     widget.addSpacer();
 }
 
-function buildSmall(widget, state) {
+function buildSmall(widget, state, day) {
     widget.backgroundColor = C.bg;
     widget.setPadding(12, 12, 12, 12);
     widget.spacing = 0;
-    const w = WORKOUTS[state.day];
+    const w = WORKOUTS[day];
     const total = w.exercises.length;
-    const done = doneCount(state, state.day);
+    const done = doneCount(state, day);
 
     const title = addText(widget, "训练 · 打卡", { font: Font.semiboldSystemFont(12), color: C.sub });
     title.centerAlignText();
     widget.addSpacer();
-    const day = addText(widget, "Day " + state.day, { font: Font.boldSystemFont(27), color: C.ink });
-    day.centerAlignText();
-    const type = addText(widget, w.type, { font: Font.semiboldSystemFont(11), color: C.blue });
+    const weekdayText = addText(widget, WEEKDAY_NAMES[day], { font: Font.boldSystemFont(27), color: C.ink });
+    weekdayText.centerAlignText();
+    const type = addText(widget, "Day " + day + " · " + w.type, { font: Font.semiboldSystemFont(11), color: C.blue });
     type.centerAlignText();
     widget.addSpacer();
     const stat = addText(widget, total === 0 ? "休息日" : "今日 " + done + "/" + total + " · 本周 " + completedDays(state) + "/6", {
@@ -387,21 +372,24 @@ function buildSmall(widget, state) {
 }
 
 async function main() {
-    const state = loadState();
+    const now = new Date();
+    const state = loadState(now);
+    const day = trainingDayOf(now);
     const actionId = args.widgetAction && args.widgetAction.id;
     if (actionId) {
-        if (applyAction(state, actionId)) saveState(state);
+        if (applyAction(state, actionId, now)) saveState(state);
         Script.complete();
         return;
     }
 
     const family = config.widgetFamily || "large";
     const widget = new ListWidget();
-    if (family === "small") buildSmall(widget, state);
-    else if (family === "medium") buildMedium(widget, state);
-    else buildLarge(widget, state);
+    if (family === "small") buildSmall(widget, state, day);
+    else if (family === "medium") buildMedium(widget, state, day);
+    else buildLarge(widget, state, day, now);
 
     if (config.runsInWidget) {
+        widget.refreshAfterDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 1, 0);
         Script.setWidget(widget);
     } else {
         await widget.presentLarge();
